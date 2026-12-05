@@ -40,9 +40,10 @@ bootloader unlocking and physical factory reset remain outside APK guarantees.
 ## Noon management ±30 minutes
 
 - Region is fixed to `Asia/Tehran`, not the user's mutable system timezone.
-- API endpoint `/api/prayertimes/892` is unverified as a city ID and may return 502.
-  The offline solar-noon estimate is the fallback; any remote Noon more than 15m from the
-  local estimate is refused. Offline estimate can differ from published prayer timetable.
+- Online noon is requested from AlAdhan for the current Iranian local date and fixed Yazd coordinates
+  (31.90 N, 54.37 E). A different response date or a deviation greater than 15 minutes from the
+  offline Yazd solar-noon estimate is rejected. Cached entries from the former Tehran calculation
+  are ignored.
 - Noon management can change protected settings only while night rule is NOT active;
   the noon window itself never pauses locks.
 - Physical recovery pathways cannot be limited to this noon interval.

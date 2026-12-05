@@ -50,6 +50,19 @@ object NativePolicy {
         return flags
     }
 
+    enum class OwnerExit {
+        CANCEL_SETUP, END_PROTECTION;
+
+        fun permitted(armed: Boolean, flags: Int): Boolean = when (this) {
+            CANCEL_SETUP -> !armed
+            END_PROTECTION -> armed && flags and SETTINGS_ALLOWED != 0
+        }
+    }
+
+    // Policy application may finish after a boundary seen as active in the snapshot.
+    fun expiryAlarmMillis(endSeconds: Long, nowMillis: Long): Long =
+        maxOf(endSeconds * 1000L, nowMillis + 1L)
+
     @JvmStatic
     fun canStartGrace(
         nowSeconds: Long,

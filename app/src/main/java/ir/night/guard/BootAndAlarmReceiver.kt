@@ -21,7 +21,7 @@ class BootAndAlarmReceiver : BroadcastReceiver() {
                 if (shouldRefreshPrayer(appContext, action)) {
                     GuardRuntime.networkExecutor.execute {
                         runCatching {
-                            if (PrayerClock.refreshFromAviny(controller.store)) {
+                            if (PrayerClock.refreshOnline(controller.store)) {
                                 GuardRuntime.policyExecutor.execute {
                                     runCatching { controller.reconcile("prayer-refresh") }
                                         .onFailure { Log.e(TAG, "Post-prayer reconcile failed", it) }

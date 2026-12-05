@@ -69,6 +69,10 @@ class PolicyCoordinator(context: Context) {
     fun canEdit(s: GuardSnapshot = snapshot(persistClock = false)): Boolean =
         !store.armed || s.has(NativePolicy.SETTINGS_ALLOWED)
 
+    fun requireEditable() {
+        check(canEdit(snapshot(persistClock = true))) { "زمان مجاز تغییر تنظیمات پایان یافته است." }
+    }
+
     // Starts a bounded test lock outside real night hours and triggers reconciliation
     @Synchronized
     fun startTestLock(durationMinutes: Long): GuardSnapshot {
@@ -212,7 +216,7 @@ class PolicyCoordinator(context: Context) {
             if (store.testPoliciesApplied != testActive) {
                 store.testPoliciesApplied = testActive
             }
-            val firstNight = realNight && (!store.lastNight || reason.startsWith("boot"))
+            val firstNight = realNight && !store.lastNight
             if (store.lastNight != realNight) {
                 store.lastNight = realNight
             }
@@ -225,7 +229,7 @@ class PolicyCoordinator(context: Context) {
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Policy apply error; do not silently claim hardening", e)
+            Log.e(TAG, "Policy apply error during $reason", e)
         }
         PolicyScheduler.scheduleNext(appContext, s, store, forceReschedule = forceApply)
         return s
@@ -235,6 +239,10 @@ class PolicyCoordinator(context: Context) {
         check(policyManager.isDeviceOwnerApp(appContext.packageName)) {
             "Device Owner is required for hardening"
         }
+        runCatching {
+            policyManager.setShortSupportMessage(admin,
+                "محافظ خواب فعال است. خروج از مدیریت در برنامه، از ۳۰ دقیقه پیش تا ۳۰ دقیقه پس از اذان ظهر یزد باز است.")
+        }.onFailure { Log.w(TAG, "Admin support message unavailable", it) }
         // Guard against the reboot -> fast uninstall race: DPM enforces this independently.
         policyManager.setUninstallBlocked(admin, appContext.packageName, true)
         if (Build.VERSION.SDK_INT >= 30) {
@@ -331,7 +339,9 @@ class PolicyCoordinator(context: Context) {
 
     fun listUserLaunchableApps(): List<AppEntry> {
         val pm = appContext.packageManager
+        val essential = safeCommunicationPackages()
         return queryUserLauncherApps(pm)
+            .filterNot { it.packageName in essential }
             .map { appInfo ->
                 AppEntry(
                     packageName = appInfo.packageName,
@@ -409,19 +419,22 @@ class PolicyCoordinator(context: Context) {
     /** Explicit uninstall flow, only inside verified noon window. Deprecated owner exit may fail. */
     @Synchronized
     @Suppress("DEPRECATION")
-    fun requestCompleteRemoval(): Boolean {
+    fun releaseOwnership(exit: NativePolicy.OwnerExit): Boolean {
         val s = snapshot(persistClock = true)
-        if (!s.has(NativePolicy.SETTINGS_ALLOWED) || !store.armed) return false
-        val policyManager = dpm ?: return true
-        if (!policyManager.isDeviceOwnerApp(appContext.packageName)) return true
+        check(exit.permitted(store.armed, s.flags)) {
+            "خروج بسته است. زمان مجاز از ۳۰ دقیقه پیش تا ۳۰ دقیقه پس از اذان ظهر یزد است."
+        }
+        val policyManager = dpm ?: return false
+        if (!policyManager.isDeviceOwnerApp(appContext.packageName)) return false
         try {
             // Remove DPC-controlled constraints before any attempt to relinquish ownership.
             policyManager.setStatusBarDisabled(admin, false)
             policyManager.setLockTaskPackages(admin, emptyArray())
             policyManager.clearPackagePersistentPreferredActivities(admin, appContext.packageName)
             if (store.suspendedPackages.isNotEmpty()) {
-                policyManager.setPackagesSuspended(admin, store.suspendedPackages.toTypedArray(), false)
-                store.suspendedPackages = emptySet()
+                val remaining = policyManager.setPackagesSuspended(admin, store.suspendedPackages.toTypedArray(), false)
+                store.suspendedPackages = remaining.toSet()
+                if (remaining.isNotEmpty()) Log.w(TAG, "Could not release all recorded packages")
             }
             MANAGED_USER_RESTRICTIONS.forEach { restriction ->
                 runCatching { policyManager.clearUserRestriction(admin, restriction) }
@@ -430,13 +443,17 @@ class PolicyCoordinator(context: Context) {
                 policyManager.setUserControlDisabledPackages(admin, emptyList())
             }
             // Restore opportunistic DNS on owner exit; may not restore a prior custom provider.
-            runCatching { policyManager.setGlobalPrivateDnsModeOpportunistic(admin) }
-            store.adultFilterApplied = false
+            if (store.adultFilterApplied) {
+                check(policyManager.setGlobalPrivateDnsModeOpportunistic(admin) == DevicePolicyManager.PRIVATE_DNS_SET_NO_ERROR)
+                store.adultFilterApplied = false
+            }
             policyManager.setUninstallBlocked(admin, appContext.packageName, false)
             // Android 8+ deprecates this; it is NOT guaranteed to work on Android 16/HyperOS.
+            check(exit.permitted(store.armed, snapshot(persistClock = true).flags))
             policyManager.clearDeviceOwnerApp(appContext.packageName)
             if (!policyManager.isDeviceOwnerApp(appContext.packageName)) {
                 store.armed = false
+                store.suspendedPackages = emptySet()
                 store.lastNight = false
                 store.clearTestLock()
                 store.testPoliciesApplied = false
@@ -448,6 +465,10 @@ class PolicyCoordinator(context: Context) {
         } catch (e: Exception) {
             Log.e(TAG, "Could not exit Device Owner", e)
         }
+        // Reconcile partially released settings while this app still owns the device.
+        staticPoliciesApplied = false
+        appliedNightState = null
+        reconcile("owner-exit-incomplete", forceApply = true)
         return false
     }
 
@@ -496,8 +517,7 @@ object PolicyScheduler {
         forceReschedule: Boolean = false
     ) {
         val nowMs = System.currentTimeMillis()
-        val testEndMs = store.testLockEndSeconds * 1000L
-        val hasActiveTest = s.has(NativePolicy.TEST_LOCK) && testEndMs > nowMs
+        val hasActiveTest = s.has(NativePolicy.TEST_LOCK)
         if (!store.armed && !hasActiveTest) {
             cancel(context)
             return
@@ -507,11 +527,11 @@ object PolicyScheduler {
 
         val candidates = ArrayList<Long>(3)
         if (hasActiveTest) {
-            candidates.add(maxOf(testEndMs, nowMs + 1_000L))
+            candidates.add(NativePolicy.expiryAlarmMillis(s.testLockEndSeconds, nowMs))
         }
         if (store.armed) {
-            if (s.has(NativePolicy.GRACE_ACTIVE) && store.graceEndSeconds * 1000L > nowMs + 1_000L) {
-                candidates.add(store.graceEndSeconds * 1000L)
+            if (s.has(NativePolicy.GRACE_ACTIVE)) {
+                candidates.add(NativePolicy.expiryAlarmMillis(store.graceEndSeconds, nowMs))
             } else {
                 candidates.add(nextClockMillis(nowZdt, 23, 0))
                 candidates.add(nextClockMillis(nowZdt, 5, 0))

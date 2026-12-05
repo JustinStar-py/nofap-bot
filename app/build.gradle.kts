@@ -13,8 +13,8 @@ android {
         applicationId = "ir.night.guard"
         minSdk = 29
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.2.4-beta"
+        versionCode = 8
+        versionName = "0.2.6-beta"
     }
 
     androidResources {
@@ -69,4 +69,9 @@ kotlin {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
     }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

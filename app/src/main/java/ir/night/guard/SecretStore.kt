@@ -27,8 +27,12 @@ class SecretStore(context: Context) {
     }
 
     @Synchronized
-    fun configure(password: CharArray) {
+    fun configure(password: CharArray, currentPassword: CharArray?) {
         require(password.size >= MIN_PASSWORD_LENGTH) { "رمز باید حداقل ۱۲ کاراکتر باشد" }
+        if (isConfigured()) {
+            check(!isLockedOut()) { "تلاش‌های ناموفق زیاد بوده است؛ یک ساعت دیگر امتحان کن." }
+            require(currentPassword != null && verify(currentPassword)) { "رمز فعلی درست نیست." }
+        }
         val salt = ByteArray(SALT_BYTES).also(rng::nextBytes)
         val hash = derive(password, salt)
         try {
